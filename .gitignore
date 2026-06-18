@@ -1,0 +1,6 @@
+hellenv/
+__pycache__/
+*.pyc
+hell_memory_db/
+*.json
+!reports/
