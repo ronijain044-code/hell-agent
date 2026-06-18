@@ -23,9 +23,7 @@ def strip_scheme(target):
 def get_url(target):
     if not target:
         return None
-    if target.startswith('http'):
-        return target
-    return f'http://{target}'
+    return target if target.startswith('http') else f'http://{target}'
 
 
 def is_web(target):
@@ -33,7 +31,12 @@ def is_web(target):
         return False
     return target.startswith('http') or (
         '.' in target and not re.match(r'^\d+\.\d+\.\d+\.\d+$', target)
+        and not target.endswith('.com') is False
     )
+
+
+def is_ip(target):
+    return bool(re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', target or ''))
 
 
 def extract_target(task):
@@ -65,6 +68,15 @@ def find_wordlist():
     return None
 
 
+def clean_output(text, max_chars=800):
+    """Trim and clean tool output for LLM analysis."""
+    lines = text.splitlines()
+    # Remove empty lines and known noise
+    lines = [l for l in lines if l.strip() and
+             'INF' not in l[:5] and 'WRN' not in l[:5]]
+    return '\n'.join(lines)[:max_chars]
+
+
 # ─── Smart Command Builder ─────────────────────────────────────────────────────
 
 def smart_commands(task):
@@ -76,29 +88,31 @@ def smart_commands(task):
     if not target:
         return [], []
 
-    web = is_web(target)
-    url = get_url(target) if web else None
-    host = strip_scheme(target) if target else None
+    host = strip_scheme(target)
+    url = get_url(target)
     wordlist = find_wordlist()
+    ip_target = is_ip(target)
 
     # ── Subdomain Enumeration ──
-    if any(w in task_lower for w in ['subdomain', 'sub', 'dns']):
-        domain = host if host else target
-        commands += [
-            f"subfinder -d {domain} -silent",
+    if any(w in task_lower for w in ['subdomain', 'sub domain', 'dns enum', 'subdomains']):
+        domain = host
+        commands = [
+            f"subfinder -d {domain} -silent -timeout 30",
             f"assetfinder --subs-only {domain}",
         ]
-        tools_needed += ['subfinder', 'assetfinder']
+        tools_needed = ['subfinder', 'assetfinder']
         return commands, tools_needed
 
     # ── Web Recon ──
-    if web or any(w in task_lower for w in ['web', 'http', 'site', 'url']):
-        commands += [
+    if not ip_target and any(w in task_lower for w in [
+        'web', 'http', 'site', 'url', 'recon', 'scan'
+    ]) or (target and target.startswith('http')):
+        commands = [
             f"whatweb {url} -a 3",
             f"katana -u {url} -silent -jc -d 3",
             f"wafw00f {url}",
         ]
-        tools_needed += ['whatweb', 'katana', 'wafw00f']
+        tools_needed = ['whatweb', 'katana', 'wafw00f']
 
         if wordlist:
             commands.append(
@@ -111,120 +125,144 @@ def smart_commands(task):
             tools_needed.append('nuclei')
 
         if any(w in task_lower for w in ['sql', 'inject']):
-            commands.append(f"sqlmap -u {url} --batch --level=2 --risk=1")
+            commands.append(f"sqlmap -u {url} --batch --level=1 --risk=1")
             tools_needed.append('sqlmap')
 
         return commands, tools_needed
 
     # ── SMB Enum ──
     if any(w in task_lower for w in ['smb', 'samba', 'shares', 'netbios']):
-        commands += [
+        commands = [
             f"nmap -sV -Pn -T4 -p 445,139 {host}",
             f"netexec smb {host}",
             f"enum4linux -a {host}",
             f"smbclient -L //{host} -N -t 10",
         ]
-        tools_needed += ['nmap', 'netexec', 'enum4linux', 'smbclient']
+        tools_needed = ['nmap', 'netexec', 'enum4linux', 'smbclient']
         return commands, tools_needed
 
-    # ── Active Directory ──
-    if any(w in task_lower for w in ['ldap', 'active directory', 'ad', 'domain controller', 'kerberos']):
-        commands += [
+    # ── Active Directory / LDAP ──
+    if any(w in task_lower for w in [
+        'ldap', 'active directory', ' ad ', 'domain controller', 'kerberos'
+    ]):
+        commands = [
             f"nmap -sV -Pn -T4 -p 389,636,88,445 {host}",
             f"netexec ldap {host}",
             f"ldapsearch -x -H ldap://{host} -b ''",
         ]
-        tools_needed += ['nmap', 'netexec', 'ldapsearch']
+        tools_needed = ['nmap', 'netexec', 'ldapsearch']
         return commands, tools_needed
 
     # ── SSH ──
-    if any(w in task_lower for w in ['ssh']):
-        commands += [
+    if 'ssh' in task_lower:
+        commands = [
             f"nmap -sV -Pn -p 22 {host}",
             f"ssh-audit {host}",
         ]
-        tools_needed += ['nmap', 'ssh-audit']
+        tools_needed = ['nmap', 'ssh-audit']
         return commands, tools_needed
 
     # ── Full Scan ──
-    if any(w in task_lower for w in ['full', 'all', 'complete', 'everything']):
-        commands += [
+    if any(w in task_lower for w in ['full', 'all ports', 'complete', 'everything']):
+        commands = [
             f"nmap -sV -Pn -T4 {host}",
             f"nmap -sV -Pn -p- --min-rate 5000 {host}",
             f"nmap -sV -Pn --script vuln -T4 {host}",
             f"nmap -O -Pn {host}",
         ]
-        tools_needed += ['nmap']
+        tools_needed = ['nmap']
         return commands, tools_needed
 
-    # ── Default Recon ──
-    commands += [f"nmap -sV -Pn -T4 {host}"]
-    tools_needed += ['nmap']
+    # ── Vuln Scan ──
+    if any(w in task_lower for w in ['vuln', 'vulnerability', 'nuclei']):
+        if target.startswith('http'):
+            commands = [f"nuclei -u {url} -severity medium,high,critical -silent"]
+        else:
+            commands = [f"nmap -sV -Pn --script vuln -T4 {host}"]
+        tools_needed = ['nuclei', 'nmap']
+        return commands, tools_needed
+
+    # ── Default: basic recon ──
+    commands = [f"nmap -sV -Pn -T4 {host}"]
+    tools_needed = ['nmap']
     return commands, tools_needed
 
 
 # ─── GitHub Integration ────────────────────────────────────────────────────────
 
 class GitHubManager:
-    def __init__(self, repo_path=None):
-        self.repo_path = repo_path or os.path.expanduser("~/hell-agent")
-        self.enabled = self._check_git()
+    def __init__(self):
+        self.repo_path = os.path.expanduser("~/hell-agent")
+        self.reports_dir = os.path.join(self.repo_path, "reports")
+        os.makedirs(self.reports_dir, exist_ok=True)
+        self.git_ok = self._check_git()
+        self.remote_ok = self._check_remote()
+
+    def _run(self, cmd):
+        try:
+            r = subprocess.run(
+                cmd, shell=True, capture_output=True,
+                text=True, cwd=self.repo_path
+            )
+            return r.returncode == 0, r.stdout.strip(), r.stderr.strip()
+        except Exception as e:
+            return False, "", str(e)
 
     def _check_git(self):
-        try:
-            result = subprocess.run(
-                "git -C " + self.repo_path + " status",
-                shell=True, capture_output=True, text=True
-            )
-            return result.returncode == 0
-        except Exception:
-            return False
+        ok, _, _ = self._run("git status")
+        return ok
 
-    def save_report(self, task, report_content):
-        """Save report to file and optionally push to GitHub."""
-        if not self.enabled:
-            return None
+    def _check_remote(self):
+        ok, out, _ = self._run("git remote -v")
+        return ok and "origin" in out
 
+    def save_and_push(self, task, report, analysis=None):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_task = re.sub(r'[^a-zA-Z0-9_-]', '_', task[:40])
-        reports_dir = os.path.join(self.repo_path, "reports")
-        os.makedirs(reports_dir, exist_ok=True)
+        safe = re.sub(r'[^a-zA-Z0-9_-]', '_', task[:50])
+        filepath = os.path.join(self.reports_dir, f"{timestamp}_{safe}.md")
 
-        filename = os.path.join(reports_dir, f"{timestamp}_{safe_task}.md")
+        content = f"# Hell Agent Report\n\n"
+        content += f"**Task:** {task}\n"
+        content += f"**Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        content += f"## Execution Report\n```\n{report}\n```\n"
+        if analysis:
+            content += f"\n## Intelligence Analysis\n{analysis}\n"
 
-        with open(filename, 'w') as f:
-            f.write(f"# Hell Agent Report\n\n")
-            f.write(f"**Task:** {task}\n")
-            f.write(f"**Time:** {datetime.now()}\n\n")
-            f.write(f"```\n{report_content}\n```\n")
+        with open(filepath, 'w') as f:
+            f.write(content)
 
-        print(f"\n[GITHUB] Report saved: {filename}")
+        print(f"\n[GITHUB] Report saved → {filepath}")
+
+        if not self.git_ok:
+            print("[GITHUB] Git not initialized. Skipping push.")
+            return filepath
+
+        if not self.remote_ok:
+            print("[GITHUB] No remote configured.")
+            print("[GITHUB] Run: git remote add origin https://github.com/ronijain044-code/hell-agent.git")
+            return filepath
 
         answer = input("[GITHUB] Push to GitHub? [Y/n]: ").strip().lower()
-        if answer != 'n':
-            self._push(filename, task)
-        return filename
+        if answer == 'n':
+            print("[GITHUB] Skipped.")
+            return filepath
 
-    def _push(self, filepath, task):
-        try:
-            cmds = [
-                f"git -C {self.repo_path} add {filepath}",
-                f'git -C {self.repo_path} commit -m "Hell report: {task[:50]}"',
-                f"git -C {self.repo_path} push"
-            ]
-            for cmd in cmds:
-                result = subprocess.run(
-                    cmd, shell=True, capture_output=True, text=True
-                )
-                if result.returncode != 0:
-                    print(f"[GITHUB] Warning: {result.stderr[:200]}")
-                else:
-                    print(f"[GITHUB] ✅ {cmd.split('git -C')[1][:40]}")
-        except Exception as e:
-            print(f"[GITHUB] Error: {e}")
+        ok, _, err = self._run(f"git add {filepath}")
+        ok2, _, err2 = self._run(f'git commit -m "Hell report: {task[:60]}"')
+        ok3, out3, err3 = self._run("git push")
+
+        if ok3:
+            print("[GITHUB] ✅ Pushed to GitHub")
+            ok4, url, _ = self._run("gh repo view --json url -q .url 2>/dev/null")
+            if ok4 and url:
+                print(f"[GITHUB] → {url}/blob/main/reports/{os.path.basename(filepath)}")
+        else:
+            print(f"[GITHUB] ❌ Push failed: {err3[:200]}")
+
+        return filepath
 
 
-# ─── Hell Brain ────────────────────────────────────────────────────────────────
+# ─── LLM Brain ────────────────────────────────────────────────────────────────
 
 class HellBrain:
     def __init__(self, model="llama3.2"):
@@ -238,11 +276,11 @@ class HellBrain:
             ollama.chat(
                 model=self.model,
                 messages=[{"role": "user", "content": "ok"}],
-                options={"num_ctx": 64, "num_predict": 5}
+                options={"num_ctx": 64, "num_predict": 3}
             )
             print(f"[BRAIN] LLM online: {self.model}")
         except Exception as e:
-            print(f"[BRAIN] LLM error: {e}")
+            print(f"[BRAIN] LLM offline: {e}")
             self.model = None
 
     def llm(self, prompt, max_tokens=800):
@@ -255,28 +293,31 @@ class HellBrain:
                     {
                         "role": "system",
                         "content": (
-                            "You are Hell, an elite autonomous penetration tester. "
-                            "You know every tool, every flag, every technique. "
-                            "You think like a senior red teamer. "
-                            "When asked for JSON, return only valid JSON. "
-                            "Never use placeholder values like <url> or TARGET. "
-                            "Always use the actual target value provided."
+                            "You are Hell, an elite senior penetration tester with 15 years experience. "
+                            "You know every security tool, every flag, every CVE, every technique. "
+                            "CRITICAL RULE: Only analyze information that was ACTUALLY in the tool outputs provided. "
+                            "Never invent or assume services that weren't shown in the output. "
+                            "Be specific, tactical, and accurate. "
+                            "When you suggest commands, use real flags and the actual target value given."
                         )
                     },
                     {"role": "user", "content": prompt}
                 ],
-                options={"temperature": 0.2, "num_ctx": 4096, "num_predict": max_tokens}
+                options={
+                    "temperature": 0.2,
+                    "num_ctx": 4096,
+                    "num_predict": max_tokens
+                }
             )
             return r["message"]["content"].strip()
-        except Exception:
+        except Exception as e:
             return None
 
-    def llm_json(self, prompt, max_tokens=600):
+    def llm_json(self, prompt, max_tokens=500):
         resp = self.llm(prompt, max_tokens)
         if not resp:
             return {}
         try:
-            # Extract JSON from response even if LLM adds extra text
             match = re.search(r'\{.*\}', resp, re.DOTALL)
             if match:
                 return json.loads(match.group(0))
@@ -284,102 +325,83 @@ class HellBrain:
             pass
         return {}
 
-    def enhance_commands(self, task, base_commands, target):
-        """LLM checks if base commands are optimal and adds improvements."""
-        if not self.model or not base_commands:
-            return base_commands
-
-        prompt = f"""Task: {task}
-Target: {target}
-Current commands planned:
-{json.dumps(base_commands, indent=2)}
-
-Are these commands correct and complete?
-If any command has wrong flags or syntax, fix it.
-Only add commands if truly needed.
-Actual target is: {target}
-
-Reply in JSON:
-{{
-  "commands": ["corrected or same command 1", "command 2"],
-  "reason": "brief explanation"
-}}"""
-
-        data = self.llm_json(prompt, max_tokens=500)
-        corrected = data.get("commands", [])
-
-        # Safety check — reject any command with angle brackets (placeholders)
-        valid = [c for c in corrected if '<' not in c and '>' not in c
-                 and 'TARGET' not in c and c.strip()]
-
-        if len(valid) >= len(base_commands):
-            return valid
-        return base_commands
-
     def fix_command(self, failed_cmd, error, task, target):
         """LLM generates a corrected version of a failed command."""
         if not self.model:
             return None
 
+        # Known fixes we can apply without LLM
+        known_fixes = {
+            "httpx": lambda t: f"httpx {t}",
+            "gobuster": lambda t: (
+                f"gobuster dir -u {t} -w /usr/share/wordlists/dirb/common.txt -q"
+                if find_wordlist() else None
+            ),
+            "subfinder": lambda t: f"subfinder -d {strip_scheme(t)} -silent -timeout 30",
+            "masscan": lambda t: f"nmap -sV -Pn -T4 {strip_scheme(t)}",
+        }
+
+        tool = failed_cmd.strip().split()[0]
+        if tool in known_fixes:
+            fix = known_fixes[tool](target or "")
+            if fix:
+                return fix
+
         prompt = f"""Task: {task}
-Target: {target}
+Actual target: {target}
 Failed command: {failed_cmd}
-Error: {error[:400]}
+Error: {error[:300]}
 
-The actual target value is: {target}
-Generate a corrected command that will work.
-Common fixes:
-- httpx uses positional URL: httpx URL (no -u flag)
-- gobuster needs -u and -w flags both
-- nmap cannot use http:// prefix, use bare IP/hostname
-- smbclient timeout: add -t 10
+Write a corrected command. Use the actual target value: {target}
+Rules:
+- httpx syntax: httpx URL (no -u flag, URL is positional)
+- gobuster syntax: gobuster dir -u URL -w WORDLIST
+- nmap cannot accept http:// prefix, use bare IP or hostname
+- No placeholder values like <url> or TARGET
 
-Reply in JSON:
-{{
-  "fixed_command": "complete corrected command here",
-  "explanation": "what was wrong"
-}}"""
+Reply JSON only:
+{{"fixed_command": "the corrected command"}}"""
 
-        data = self.llm_json(prompt, max_tokens=300)
+        data = self.llm_json(prompt, 200)
         fixed = data.get("fixed_command", "")
-
-        # Reject if still has placeholders
         if not fixed or '<' in fixed or '>' in fixed or 'TARGET' in fixed:
             return None
         return fixed
 
     def analyze_results(self, task, results, target):
-        """LLM analyzes tool outputs and gives real intelligence."""
+        """LLM analyzes only actual tool output — no hallucination."""
         if not self.model:
             return None
 
         outputs = []
         for r in results:
-            if r.get("stdout") and r.get("success"):
-                cmd = r.get("command", "")
-                out = r["stdout"][:600]
-                outputs.append(f"[{cmd}]\n{out}")
+            if r.get("success") and r.get("stdout"):
+                out = clean_output(r["stdout"], 600)
+                if out.strip():
+                    cmd = r.get("command", "unknown")
+                    outputs.append(f"[Tool: {cmd}]\n{out}")
 
         if not outputs:
-            return None
+            return "No successful output to analyze."
 
-        prompt = f"""You are Hell, elite pentester analyzing scan results.
-
-Task: {task}
+        prompt = f"""Task: {task}
 Target: {target}
 
-Scan outputs:
+ACTUAL tool outputs (analyze ONLY what is shown here):
+---
 {chr(10).join(outputs[:4])}
+---
 
-Provide a tactical analysis:
-1. What services/technologies were found
-2. Specific vulnerabilities or weaknesses observed
-3. Exact next commands to run (with real flags and target)
-4. Priority assessment
+Based ONLY on the actual output above:
+1. What was actually found? (ports, services, subdomains, technologies)
+2. What specific weaknesses or interesting findings stand out?
+3. What are the exact next commands to run based on these findings?
+   (provide real commands with the actual target {target})
+4. Risk priority of findings
 
-Be specific and actionable. Use exact tool commands."""
+Do NOT mention anything not visible in the output above."""
 
-        return self.llm(prompt, max_tokens=600)
+        return self.llm(prompt, 700)
 
     def run_task(self, task):
         print(f"\n{'='*60}")
@@ -388,69 +410,69 @@ Be specific and actionable. Use exact tool commands."""
 
         target = extract_target(task)
 
-        # Step 1 — Build commands
+        # Step 1 — Build smart commands
         commands, tools_needed = smart_commands(task)
 
         if not commands:
-            print("[!] No target detected. Include an IP, domain, or URL.")
+            print("[!] No target found. Include an IP, domain, or URL.")
+            print("    Examples:")
+            print("      web recon on https://example.com")
+            print("      smb enum on 192.168.1.10")
+            print("      subdomain enum on example.com")
             return
 
-        # Step 2 — Auto install missing tools
+        # Step 2 — Auto-install missing tools
         for tool in tools_needed:
             if not check_installed(tool):
                 auto_install(tool)
-
-        # Step 3 — LLM enhancement
-        commands = self.enhance_commands(task, commands, target)
 
         print(f"[PLAN] {len(commands)} commands:")
         for i, c in enumerate(commands, 1):
             print(f"  {i}. {c}")
         print()
 
-        # Step 4 — Execute
+        # Step 3 — Execute
         result = run_workflow(commands)
 
-        # Step 5 — Recovery loop
+        # Step 4 — Recovery for failures
         recovery = []
         for res in result.get("results", []):
             if not res.get("success"):
                 stderr = res.get("stderr", "")
+                if "timed out" in stderr:
+                    print(f"[RECOVERY] Timeout on: {res['command'][:50]} — skipping")
+                    continue
+
                 print(f"\n[RECOVERY] Failed: {res['command'][:60]}")
-                print(f"[RECOVERY] Error: {stderr[:120]}")
+                print(f"[RECOVERY] Error:  {stderr[:100]}")
 
                 fixed = self.fix_command(
                     res["command"], stderr, task, target or ""
                 )
-
                 if fixed:
-                    print(f"[RECOVERY] Retry: {fixed}")
+                    print(f"[RECOVERY] Retry:  {fixed}")
                     retry = run_command(fixed)
                     recovery.append(retry)
-                    status = "✅ Success" if retry.get("success") else "❌ Failed again"
-                    print(f"[RECOVERY] {status}")
+                    print(f"[RECOVERY] {'✅ Success' if retry.get('success') else '❌ Failed again'}")
                 else:
-                    print("[RECOVERY] No fix found, skipping.")
+                    print("[RECOVERY] No fix found.")
 
-        # Merge recovery results
         if recovery:
             result["results"].extend(recovery)
             result["executed"] = len(result["results"])
-            result["success"] = sum(
-                1 for r in result["results"] if r.get("success")
-            )
+            result["success"] = sum(1 for r in result["results"] if r.get("success"))
             result["failed"] = result["executed"] - result["success"]
 
-        # Step 6 — Save findings to memory
+        # Step 5 — Save findings
         for res in result.get("results", []):
             if res.get("success") and res.get("stdout"):
                 add_finding(res["stdout"])
 
-        # Step 7 — Report
+        # Step 6 — Report
         report = generate_report(task, result)
         print(report)
 
-        # Step 8 — LLM intelligence analysis
+        # Step 7 — Intelligence analysis (only real output)
         analysis = self.analyze_results(task, result.get("results", []), target)
         if analysis:
             print(f"\n{'='*60}")
@@ -458,13 +480,10 @@ Be specific and actionable. Use exact tool commands."""
             print(f"{'='*60}")
             print(analysis)
 
-        # Step 9 — GitHub (save + ask to push)
-        full_output = report
-        if analysis:
-            full_output += f"\n\n## Intelligence Analysis\n{analysis}"
-        self.github.save_report(task, full_output)
+        # Step 8 — Save and GitHub push
+        self.github.save_and_push(task, report, analysis)
 
-        # Step 10 — Update session memory
+        # Step 9 — Update memory
         add_history(task)
         self.session_memory = get_history()
 
@@ -473,13 +492,13 @@ Be specific and actionable. Use exact tool commands."""
 
 # ─── Entry Point ──────────────────────────────────────────────────────────────
 
-HELP_TEXT = """
-╔══════════════════════════════════════════════════════════╗
-║           HELL AGENT — GOD MODE v6                      ║
-║   LLM Brain + Auto-Install + Recovery + GitHub          ║
-╚══════════════════════════════════════════════════════════╝
+BANNER = """
+╔══════════════════════════════════════════════════════════════╗
+║              HELL AGENT — GOD MODE v7                       ║
+║     LLM Brain · Auto-Install · Recovery · GitHub            ║
+╚══════════════════════════════════════════════════════════════╝
 
-Example tasks:
+Tasks:
   web recon on https://webscraper.io
   subdomain enum on google.com
   smb enum on 192.168.1.10
@@ -488,14 +507,14 @@ Example tasks:
   ssh audit on 192.168.1.1
 
 Commands:
-  history          — show past tasks
-  findings         — show saved findings
-  exit / quit      — exit Hell
+  history    — show past tasks
+  findings   — show saved findings
+  exit       — quit
 """
 
 
 if __name__ == "__main__":
-    print(HELP_TEXT)
+    print(BANNER)
     brain = HellBrain()
 
     while True:
@@ -505,15 +524,22 @@ if __name__ == "__main__":
                 continue
 
             if task.lower() == "history":
-                h = get_history()
-                for item in h[-10:]:
-                    print(f"  {item.get('timestamp','')} | {item.get('task','')}")
+                h = get_history()[-10:]
+                if not h:
+                    print("  No history yet.")
+                for item in h:
+                    ts = item.get('timestamp', '')[:19]
+                    t = item.get('task', '')
+                    print(f"  {ts}  {t}")
                 continue
 
             if task.lower() == "findings":
                 from memory_engine import get_findings
-                for f in get_findings()[-5:]:
-                    print(f"  {f[:200]}")
+                findings = get_findings()[-5:]
+                if not findings:
+                    print("  No findings yet.")
+                for f in findings:
+                    print(f"  {str(f)[:200]}\n")
                 continue
 
             if task.lower() in ["exit", "quit", "bye"]:
